@@ -85,6 +85,11 @@ CREATE TABLE IF NOT EXISTS supplier_catalog_variants (
   disposition TEXT NOT NULL CHECK(disposition IN ('existing_present','existing_backfill','missing_create','identity_conflict')),
   blocker_reason TEXT,
   raw_json TEXT NOT NULL,
+  shopify_product_id TEXT,
+  shopify_variant_id TEXT,
+  shopify_inventory_item_id TEXT,
+  shopify_handle TEXT,
+  shopify_verified_at TEXT,
   updated_at TEXT NOT NULL,
   PRIMARY KEY (supplier_slug, sku),
   FOREIGN KEY (supplier_slug, external_product_id)
@@ -118,6 +123,37 @@ CREATE TABLE IF NOT EXISTS supplier_catalog_queue (
 );
 CREATE INDEX IF NOT EXISTS idx_supplier_queue_priority
   ON supplier_catalog_queue(supplier_slug, state, priority, supplier_stock_total DESC);
+
+CREATE TABLE IF NOT EXISTS supplier_catalog_batches (
+  batch_id TEXT PRIMARY KEY,
+  supplier_slug TEXT NOT NULL,
+  source_run_id TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK(mode IN ('draft-only','live-approved')),
+  state TEXT NOT NULL CHECK(state IN ('planned','running','blocked','completed','cancelled')),
+  max_items INTEGER NOT NULL CHECK(max_items BETWEEN 1 AND 10),
+  created_at TEXT NOT NULL,
+  started_at TEXT,
+  completed_at TEXT,
+  report_json TEXT,
+  FOREIGN KEY(source_run_id) REFERENCES supplier_catalog_imports(run_id)
+);
+CREATE TABLE IF NOT EXISTS supplier_catalog_batch_items (
+  batch_id TEXT NOT NULL,
+  sequence INTEGER NOT NULL,
+  supplier_slug TEXT NOT NULL,
+  external_product_id TEXT NOT NULL,
+  action TEXT NOT NULL CHECK(action IN ('variant_backfill','product_create')),
+  state TEXT NOT NULL CHECK(state IN ('planned','dry_run_green','blocked','draft_created','verified','completed')),
+  input_json TEXT NOT NULL,
+  precondition_json TEXT,
+  result_json TEXT,
+  blocker_json TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY(batch_id,sequence),
+  UNIQUE(batch_id,external_product_id),
+  FOREIGN KEY(batch_id) REFERENCES supplier_catalog_batches(batch_id),
+  FOREIGN KEY(supplier_slug, external_product_id) REFERENCES supplier_catalog_families(supplier_slug,external_product_id)
+);
 
 CREATE VIEW IF NOT EXISTS president_safety_catalog_queue_v AS
 SELECT f.brand, f.title, f.category, f.group_name, f.subgroup,
@@ -163,11 +199,19 @@ def first_tag(row: dict, key: str) -> str | None:
     vals=(row.get('catalog_tags') or {}).get(key) or []
     return str(vals[0]).strip() if vals else None
 
+def _apply_schema(con: sqlite3.Connection) -> None:
+    con.executescript(SCHEMA)
+    existing={r[1] for r in con.execute('PRAGMA table_info(supplier_catalog_variants)')}
+    for name in ('shopify_product_id','shopify_variant_id','shopify_inventory_item_id','shopify_handle','shopify_verified_at'):
+        if name not in existing:
+            con.execute(f'ALTER TABLE supplier_catalog_variants ADD COLUMN {name} TEXT')
+
+
 def ensure_schema(db_path: Path) -> None:
     db_path=Path(db_path);db_path.parent.mkdir(parents=True,exist_ok=True)
     con=sqlite3.connect(db_path)
     try:
-        con.execute('PRAGMA foreign_keys=ON');con.executescript(SCHEMA);con.commit()
+        con.execute('PRAGMA foreign_keys=ON');_apply_schema(con);con.commit()
     finally:con.close()
 
 def import_catalog(db_path: Path, source: Path, missing_path: Path, partial_path: Path, conflicts_path: Path) -> dict:
@@ -195,7 +239,7 @@ def import_catalog(db_path: Path, source: Path, missing_path: Path, partial_path
     con=sqlite3.connect(db_path); con.row_factory=sqlite3.Row
     try:
         con.execute('PRAGMA foreign_keys=ON'); con.execute('PRAGMA busy_timeout=10000')
-        con.executescript(SCHEMA)
+        _apply_schema(con)
         with con:
             con.execute("INSERT INTO supplier_catalog_imports(run_id,supplier_slug,source_kind,source_path,source_sha256,source_exported_at,row_count,family_count,started_at,status) VALUES(?,?,?,?,?,?,?,?,?,?)",(run_id,SUPPLIER_SLUG,'president_safety_authenticated_elastic',str(source),digest,next(iter(exported)),len(source_rows),len(rows_by_family),started,'running'))
             con.execute("UPDATE supplier_catalog_families SET active=0 WHERE supplier_slug=?",(SUPPLIER_SLUG,))
@@ -263,9 +307,35 @@ def verify(db_path: Path, run_id: str | None=None) -> dict:
         return {'status':'green','quick_check':qc,'import':imp,'counts':counts,'priorities':priorities,'dispositions':dispositions,'products_table_untouched_count':products_count}
     finally: con.close()
 
+def plan_next_batch(db_path: Path, priority: str='P1', limit: int=10, mode: str='draft-only') -> dict:
+    if priority not in ('P1','P2'): raise ValueError('only P1/P2 can be planned')
+    if not 1 <= limit <= 10: raise ValueError('batch limit must be 1..10')
+    con=sqlite3.connect(db_path);con.row_factory=sqlite3.Row
+    try:
+        con.execute('PRAGMA foreign_keys=ON');con.execute('PRAGMA busy_timeout=10000');_apply_schema(con)
+        rows=con.execute("""SELECT q.*,f.title,f.brand,f.category,f.group_name,f.subgroup,f.coverage_status,f.matched_skus,f.source_updated_at FROM supplier_catalog_queue q JOIN supplier_catalog_families f ON f.supplier_slug=q.supplier_slug AND f.external_product_id=q.external_product_id WHERE q.supplier_slug=? AND q.priority=? AND q.state='candidate' AND q.blocker_count=0 AND NOT EXISTS (SELECT 1 FROM supplier_catalog_batch_items bi JOIN supplier_catalog_batches b ON b.batch_id=bi.batch_id WHERE bi.supplier_slug=q.supplier_slug AND bi.external_product_id=q.external_product_id AND b.state IN ('planned','running','blocked','completed')) ORDER BY q.supplier_stock_total DESC,q.external_product_id LIMIT ?""",(SUPPLIER_SLUG,priority,limit)).fetchall()
+        if not rows: raise ValueError(f'no unplanned {priority} candidates')
+        source_run_ids={r['last_seen_run_id'] for r in rows}
+        if len(source_run_ids)!=1: raise ValueError('candidate source runs differ')
+        batch_id='ps-'+datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'-'+uuid.uuid4().hex[:8]
+        created=now()
+        with con:
+            con.execute("INSERT INTO supplier_catalog_batches(batch_id,supplier_slug,source_run_id,mode,state,max_items,created_at) VALUES(?,?,?,?,?,?,?)",(batch_id,SUPPLIER_SLUG,next(iter(source_run_ids)),mode,'planned',limit,created))
+            for i,r in enumerate(rows,1):
+                variants=[dict(x) for x in con.execute("SELECT sku,ean,external_variation_id,variation_title,wholesale_cost_eur,retail_price_eur,supplier_quantity_raw,sold_in_multiples_of,unit_description,image_url,coverage_status,disposition,blocker_reason FROM supplier_catalog_variants WHERE supplier_slug=? AND external_product_id=? ORDER BY sku",(SUPPLIER_SLUG,r['external_product_id']))]
+                payload={'queue':dict(r),'variants':variants}
+                con.execute("INSERT INTO supplier_catalog_batch_items(batch_id,sequence,supplier_slug,external_product_id,action,state,input_json,updated_at) VALUES(?,?,?,?,?,?,?,?)",(batch_id,i,SUPPLIER_SLUG,r['external_product_id'],r['queue_kind'],'planned',json.dumps(payload,ensure_ascii=False,sort_keys=True),created))
+        return {'status':'planned','batch_id':batch_id,'mode':mode,'priority':priority,'items':[{'sequence':i,'external_product_id':r['external_product_id'],'title':r['title'],'brand':r['brand'],'action':r['queue_kind'],'missing_skus':r['missing_skus'],'supplier_stock_total':r['supplier_stock_total']} for i,r in enumerate(rows,1)]}
+    finally:con.close()
+
 def main():
     p=argparse.ArgumentParser();sub=p.add_subparsers(dest='cmd',required=True)
     i=sub.add_parser('import');i.add_argument('--db',type=Path,required=True);i.add_argument('--source',type=Path,required=True);i.add_argument('--missing',type=Path,required=True);i.add_argument('--partial',type=Path,required=True);i.add_argument('--conflicts',type=Path,required=True)
     v=sub.add_parser('verify');v.add_argument('--db',type=Path,required=True);v.add_argument('--run-id')
-    a=p.parse_args();out=import_catalog(a.db,a.source,a.missing,a.partial,a.conflicts) if a.cmd=='import' else verify(a.db,a.run_id);print(json.dumps(out,ensure_ascii=False,indent=2,sort_keys=True))
+    pb=sub.add_parser('plan-batch');pb.add_argument('--db',type=Path,required=True);pb.add_argument('--priority',choices=['P1','P2'],default='P1');pb.add_argument('--limit',type=int,default=10);pb.add_argument('--mode',choices=['draft-only','live-approved'],default='draft-only')
+    a=p.parse_args()
+    if a.cmd=='import':out=import_catalog(a.db,a.source,a.missing,a.partial,a.conflicts)
+    elif a.cmd=='verify':out=verify(a.db,a.run_id)
+    else:out=plan_next_batch(a.db,a.priority,a.limit,a.mode)
+    print(json.dumps(out,ensure_ascii=False,indent=2,sort_keys=True))
 if __name__=='__main__': main()
