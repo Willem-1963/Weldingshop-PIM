@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QSplitter,
+    QTabWidget,
 )
 from PySide6.QtCore import Qt
 
@@ -14,6 +15,7 @@ from app.gui.widgets.sidebar import Sidebar
 from app.gui.widgets.kpi_cards import KpiCards
 from app.gui.widgets.product_table import ProductTable
 from app.gui.widgets.product_detail import ProductDetail
+from app.gui.widgets.supplier_catalog_browser import SupplierCatalogBrowser
 
 
 class MainWindow(QMainWindow):
@@ -65,8 +67,16 @@ class MainWindow(QMainWindow):
         content_layout.addWidget(header)
         content_layout.addWidget(subtitle)
         content_layout.addWidget(self.kpis)
-        content_layout.addWidget(self.search)
-        content_layout.addWidget(splitter, 1)
+        product_page = QWidget()
+        product_page_layout = QVBoxLayout(product_page)
+        product_page_layout.setContentsMargins(0, 0, 0, 0)
+        product_page_layout.addWidget(self.search)
+        product_page_layout.addWidget(splitter, 1)
+        self.supplier_catalog = SupplierCatalogBrowser()
+        tabs = QTabWidget()
+        tabs.addTab(product_page, "Producten")
+        tabs.addTab(self.supplier_catalog, "Leverancierscatalogus")
+        content_layout.addWidget(tabs, 1)
 
         root_layout.addWidget(content, 1)
 

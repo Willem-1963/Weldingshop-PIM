@@ -30,4 +30,6 @@ def init_database():
     from app.models.specification import ProductSpecification
 
     Base.metadata.create_all(bind=engine)
+    from app.importers.president_safety_catalog import ensure_schema
+    ensure_schema(DATABASE_PATH)
     print(f"Database aangemaakt/gecontroleerd: {DATABASE_PATH}")
