@@ -46,6 +46,7 @@ from app.suppliers.quality import quality_policy_for
 from app.suppliers.routes import supplier_route
 from app.suppliers.category_locks import (
     COLLECTION_TAG_VALUE_KEYS, locked_collection_tags, locked_metafields,
+    locked_controlled_tag_ownership,
     STOREFRONT_FILTER_HG_TYPE_VALUES_KEY, locked_tree_values,
     typed_metafields_from_authority, verified_category_import_lock,
 )
@@ -3040,7 +3041,24 @@ def _preserve_existing_shopify_tree(
     approved_values = locked_tree_values(product) if allow_approved_tree else None
     if approved_values is not None:
         if any(key in approved_values for key in COLLECTION_TAG_VALUE_KEYS):
-            product_input["tags"] = locked_collection_tags(product)
+            desired_tags = locked_collection_tags(product)
+            ownership = locked_controlled_tag_ownership(product)
+            if ownership:
+                desired_owned = {
+                    tag for tag, policy in ownership.items()
+                    if policy.get("disposition") == "desired"
+                }
+                if set(desired_tags) != desired_owned:
+                    raise ValueError(
+                        "Approved collection tags and controlled ownership disagree"
+                    )
+                existing_tags = list(shopify_product.get("tags") or [])
+                product_input["tags"] = _clean_shopify_tags([
+                    *(tag for tag in existing_tags if tag not in ownership),
+                    *desired_tags,
+                ])
+            else:
+                product_input["tags"] = desired_tags
         if approved_values.get("category"):
             product_input["category"] = str(approved_values["category"])
     product_input.pop("metafields", None)

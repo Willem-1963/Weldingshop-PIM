@@ -34,11 +34,13 @@ ADDITIONAL_CUSTOM_METAFIELD_KEYS = (
 # Registry membership protects a field; it does not wire it into normal sync.
 TYPED_CUSTOM_METAFIELD_TYPES = MappingProxyType({
     "custom.filter_hg_type": "list.single_line_text_field",
+    "custom.filter_automotive_type": "list.single_line_text_field",
 })
 STOREFRONT_FILTER_HG_TYPE_VALUES_KEY = "storefront_filter_hg_type_values_json"
 TYPED_CUSTOM_VALUE_KEYS = MappingProxyType({
     # Existing explicit typed-lock contract retained for backwards compatibility.
     "filter_hg_type": "custom.filter_hg_type",
+    "filter_automotive_type": "custom.filter_automotive_type",
     # Near-30 bounded optional contract. Presence is never inferred or backfilled.
     STOREFRONT_FILTER_HG_TYPE_VALUES_KEY: "custom.filter_hg_type",
 })
@@ -326,6 +328,31 @@ def locked_collection_tags(product: dict) -> list[str]:
         else:
             tags.extend(part.strip() for part in str(source).split(","))
     return list(dict.fromkeys(tag for tag in tags if tag))
+
+
+def locked_controlled_tag_ownership(product: dict) -> dict[str, dict[str, Any]]:
+    """Return the exact tag universe owned by an approved lock.
+
+    A desired tag list alone cannot safely remove an obsolete route tag.  The
+    provenance therefore names every controlled tag and marks each one desired
+    or removed.  Older locks without this contract keep their legacy behavior.
+    """
+    evidence = _raw_data(product).get("category_file_import") or {}
+    if not isinstance(evidence, dict) or not evidence.get("locked"):
+        return {}
+    ownership = evidence.get("controlled_tag_ownership") or {}
+    if not isinstance(ownership, dict):
+        raise ValueError("controlled_tag_ownership must be an object")
+    normalized: dict[str, dict[str, Any]] = {}
+    for raw_tag, raw_policy in ownership.items():
+        tag = str(raw_tag or "").strip()
+        if not tag or not isinstance(raw_policy, dict):
+            raise ValueError("controlled_tag_ownership contains an invalid row")
+        disposition = str(raw_policy.get("disposition") or "").strip()
+        if disposition not in {"desired", "removed"}:
+            raise ValueError(f"Invalid controlled tag disposition for {tag}")
+        normalized[tag] = dict(raw_policy)
+    return normalized
 
 
 def install_category_locks(conn: sqlite3.Connection, records: list[dict]) -> None:
