@@ -668,6 +668,17 @@ def _int_or_none(value: Any) -> int | None:
         return None
 
 
+
+def _is_app_managed_bundle_parent(product: dict[str, Any]) -> bool:
+    """Keep app-managed bundle parent inventory exclusively under the bundle app."""
+    raw = product.get("_raw_data") or {}
+    marker = raw.get("simple_bundles_v2") if isinstance(raw, dict) else None
+    return bool(
+        isinstance(marker, dict)
+        and marker.get("managed") is True
+        and marker.get("direct_inventory_write") is False
+    )
+
 def _raw_shopify_inventory_quantity(product: dict[str, Any]) -> int | None:
     raw = product.get("_raw_data") or {}
     candidates = [
@@ -4483,7 +4494,12 @@ def sync_all_products(
         product for product in priced_to_sync if not _eligible(product)
     ]
     _validate_product_content_gate(priced_to_sync, source if partial_result is not None else all_source)
-    sync_source = list(priced_to_sync)
+    # Simple Bundles 2.0 owns bundle-parent identity, price and inventory writes.
+    # Supplier sync remains authoritative only for the component variants.
+    sync_source = [
+        product for product in priced_to_sync
+        if not _is_app_managed_bundle_parent(product)
+    ]
     excluded = [
         *unavailable, *existing_unpriced, *isolated_missing_image,
         *isolated_incomplete_content,
@@ -4870,7 +4886,12 @@ def sync_all_products(
         "Verlopen conceptproducten archiveren",
     )
 
-    inventory_source_products = [] if use_shopify_stock else sync_source
+    inventory_source_products = (
+        [] if use_shopify_stock else [
+            product for product in sync_source
+            if not _is_app_managed_bundle_parent(product)
+        ]
+    )
     _progress(progress_callback, 60, "Voorraadlocatie activeren…")
     activation_rows = [
         {

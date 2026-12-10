@@ -3015,7 +3015,7 @@ def show_supplier_product_details(supplier_slug: str, sku: str) -> None:
             st.error(f"Opslaan in Shopify mislukt: {exc}")
     is_certilas = supplier_slug == "certilas"
     price_columns = st.columns(4 if is_certilas else 3)
-    price_columns[0].metric("Inkoopprijs", euro(product.get("price")))
+    price_columns[0].metric("Bruto-/van-prijs", euro(product.get("price")))
     price_columns[1].metric("Verkoopprijs", euro(product.get("sale_price")))
     price_columns[2].metric("Kostprijs", euro(product.get("cost_price")))
     if is_certilas:
